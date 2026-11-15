@@ -1213,6 +1213,79 @@ assert_ok 'cd src/ does not list files' \
   '! command awk -F "\t" '\''$1=="file"{found=1} END{exit !found}'\'' "$_tree/out/file_rows"'
 command rm -rf "$_tree"
 
+# --- cache clear and trap restore ---
+__fzf_rtfm_entry_cache[rtfm-probe]=$'\t'
+__fzf_rtfm_wants_files_cache[rtfm-probe]=1
+fzf_rtfm_clear_cache
+assert_ok 'clear cache drops parsed entries' \
+  '[[ -z ${__fzf_rtfm_entry_cache[rtfm-probe]+x} ]]'
+assert_ok 'clear cache drops wants-files notes' \
+  '[[ -z ${__fzf_rtfm_wants_files_cache[rtfm-probe]+x} ]]'
+
+_tf=$(mktemp "${TMPDIR:-/tmp}/rtfm-trap.XXXXXX")
+builtin trap ':' EXIT
+builtin trap 'true' INT
+builtin trap 'true' QUIT
+__fzf_rtfm_trap_push
+builtin trap 'false' EXIT
+builtin trap 'false' INT
+builtin trap 'false' QUIT
+__fzf_rtfm_trap_pop
+builtin trap >"$_tf"
+_trap_now="$(<"$_tf")"
+assert_ok 'trap pop restores the caller INT trap' \
+  '[[ "$_trap_now" == *"trap -- true INT"* ]]'
+assert_ok 'trap pop restores the caller QUIT trap' \
+  '[[ "$_trap_now" == *"trap -- true QUIT"* ]]'
+assert_ok 'trap pop leaves EXIT alone' \
+  '[[ "$_trap_now" == *"trap -- false EXIT"* ]]'
+builtin trap - INT QUIT
+builtin trap ':' EXIT
+__fzf_rtfm_trap_push
+builtin trap 'false' INT
+builtin trap 'false' QUIT
+__fzf_rtfm_trap_pop
+builtin trap >"$_tf"
+_trap_now="$(<"$_tf")"
+assert_ok 'trap pop puts back an EXIT trap it did not install' \
+  '[[ "$_trap_now" == *"trap -- : EXIT"* ]]'
+assert_ok 'trap pop clears INT when the caller had none' \
+  '[[ "$_trap_now" != *" INT"* ]]'
+builtin trap - EXIT INT QUIT
+assert_ok 'command picker does not install an EXIT trap' \
+  '! functions __fzf_tab_pick_command | command rg -q "EXIT"'
+assert_ok 'mixed picker does not install an EXIT trap' \
+  '! functions __fzf_pick_mixed | command rg -q "EXIT"'
+command rm -f -- "$_tf"
+
+_rtfm_removed=
+bindkey() {
+  if [[ "$1" == -r ]]; then
+    _rtfm_removed="$2"
+    return 0
+  fi
+  print -r -- '"^[m" fzf_man_opts_widget'
+}
+__fzf_rtfm_unbind_own_meta_m
+assert_ok 'Alt-m drops a leftover RTFM widget' '[[ "$_rtfm_removed" == "^[m" ]]'
+_rtfm_removed=
+bindkey() {
+  if [[ "$1" == -r ]]; then
+    _rtfm_removed="$2"
+    return 0
+  fi
+  print -r -- '"^[m" accept-line'
+}
+__fzf_rtfm_unbind_own_meta_m
+assert_ok 'Alt-m keeps a user widget' '[[ -z "$_rtfm_removed" ]]'
+bindkey() { :; }
+
+__fzf_rtfm_tree_depth=7
+builtin source "$ROOT/fzf-man-opts.zsh"
+assert_ok 're-source keeps a custom tree depth' \
+  '[[ $__fzf_rtfm_tree_depth == 7 ]]'
+__fzf_rtfm_tree_depth=3
+
 print -r -- ""
 print -r -- "passed=$PASS failed=$FAIL"
 (( FAIL == 0 ))
