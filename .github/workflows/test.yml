@@ -10,6 +10,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
-        run: sudo apt-get update && sudo apt-get install -y zsh ripgrep man-db
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh ripgrep man-db git fzf manpages curl
+          sudo apt-get install -y bsdextrautils || sudo apt-get install -y bsdmainutils
+          sudo mandb -q || true
+      - name: Syntax check
+        run: zsh -n fzf-man-opts.zsh
       - name: Unit tests
         run: zsh tests/rtfm-unit.zsh
