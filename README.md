@@ -76,13 +76,14 @@ $ ls <Tab>
 
 ```text
 $ sudo docker ps <Tab>   → skips sudo; shows docker-ps options
-$ sudo xbp<Tab>          → history lines that start with sudo, then PATH names
+$ sudo xbp<Tab>          → history 1 | rg sudo, then PATH names
                            xbp is only the filter; delete it to see the rest
+$ sudo / ~ $HOME ./<Tab> → directories (also /path and ./path)
 $ ip addr <Tab>          → ip-address man options / verbs
 $ sv status <Tab>        → services under $SVDIR
 ```
 
-Accepting a history line keeps `sudo` and inserts the rest (`xbps-install -Suvy`). The same lock applies to `cd` and `pushd`: past `cd` and `pushd` lines come first, then directories, and the fragment you typed is only the filter.
+Accepting a history line keeps `sudo` and inserts the rest (`xbps-install -Suvy`). A directory picked from `/`, `~`, `$HOME`, or `./` stays open (`sudo src/`) so the next Tab can walk into it. The same lock applies to `cd` and `pushd`: past `cd` and `pushd` lines come first, then directories, and the fragment you typed is only the filter.
 
 ### In-picker help
 
@@ -250,7 +251,7 @@ Technical reference for contributors and anyone debugging the widget.
 ```zsh
 fzf_diagnose_cmd git     # man/help/parse dump for one command
 fzf_rtfm_diagnose        # TTY / fzf / environment dump
-fzf_rtfm_clear_cache     # drop cached man/--help rows for this shell
+fzf_rtfm_clear_cache     # drop cached man/--help rows and the PATH name list
 ```
 
 RTFM owns Tab. If Tab is still stock completion, call `fzf_rtfm_rebind_tab` at the **end** of `~/.zshrc`.  

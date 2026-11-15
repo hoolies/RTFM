@@ -102,7 +102,7 @@
 #               FZF_RTFM_NO_PATH_SCHEME=1 disables --scheme path for very old fzf.
 #               __fzf_rtfm_tree_depth (default 3) is the directory fuzzy depth. / stays 1.
 #               Set it before sourcing; a later source keeps the value.
-#               fzf_rtfm_clear_cache drops cached man/--help rows for this shell.
+#               fzf_rtfm_clear_cache drops cached man/--help rows and the PATH name list.
 
 # ---------- Basic helpers ----------
 __fzf_is_empty() { [[ -z "$1" ]]; }
@@ -1822,11 +1822,13 @@ __fzf_rtfm_man_options_from_topic() {
 typeset -gA __fzf_rtfm_entry_cache
 typeset -gA __fzf_rtfm_wants_files_cache
 
-# Drop parsed man/--help rows and the "wants files" notes for this shell.
+# Drop parsed man/--help rows, the "wants files" notes, and the PATH name list.
 fzf_rtfm_clear_cache() {
   emulate -L zsh
   __fzf_rtfm_entry_cache=()
   __fzf_rtfm_wants_files_cache=()
+  __fzf_rtfm_cmd_names_key=
+  __fzf_rtfm_cmd_names_cache=
 }
 
 # Remember whether a topic's SYNOPSIS asks for a file. 1 = yes, 0 = no.
@@ -2362,6 +2364,10 @@ __fzf_rtfm_dir_pick_stays_open() {
   words=("${(@f)$( __fzf_rtfm_wsplit "$line" )}")
   (( ${#words} )) || return 1
   scan="$(__fzf_rtfm_scan_command_words "${words[@]}")" || true
+  # sudo src/ stays open so the next Tab can walk into the directory.
+  if __fzf_rtfm_is_wrapper "${words[1]}" && [[ "$scan" != cmd\ * ]]; then
+    return 0
+  fi
   [[ "$scan" == cmd\ * ]] || return 1
   idx="${scan#cmd }"
   cmd="$(__fzf_rtfm_shell_unquote "${words[idx]}")"
@@ -2415,14 +2421,14 @@ __fzf_tab_completing_command_name() {
 
 __fzf_path_executable_names() {
   setopt localoptions noshwordsplit
-  builtin rehash 2>/dev/null
+  # Names only. The hash is refreshed once per PATH, in __fzf_tab_command_names.
+  # Statting every file on every Tab is what made `sudo` wait.
   local k p
   for k in ${(ko)commands}; do
     p="${commands[$k]}"
     [[ -n "$p" && "$p" == /* ]] || continue
-    [[ -f "$p" && -x "$p" ]] || continue
     print -r -- "$k"
-  done | command sort -u
+  done
 }
 
 __fzf_rtfm_cmd_picker_shell_words() {
@@ -2436,10 +2442,21 @@ __fzf_rtfm_cmd_picker_shell_words() {
 }
 
 __fzf_tab_command_names() {
-  {
-    __fzf_path_executable_names
-    __fzf_rtfm_cmd_picker_shell_words
-  } | command sort -u
+  if [[ "${__fzf_rtfm_cmd_names_key-}" == "$PATH" && -n "${__fzf_rtfm_cmd_names_cache-}" ]]; then
+    print -r -- "$__fzf_rtfm_cmd_names_cache"
+    return 0
+  fi
+  local names
+  builtin rehash 2>/dev/null || true
+  names="$(
+    {
+      __fzf_path_executable_names
+      __fzf_rtfm_cmd_picker_shell_words
+    } | command sort -u
+  )" || return 1
+  typeset -g __fzf_rtfm_cmd_names_key="$PATH"
+  typeset -g __fzf_rtfm_cmd_names_cache="$names"
+  print -r -- "$names"
 }
 
 __fzf_tab_command_matches() {
@@ -2619,12 +2636,62 @@ __fzf_rtfm_hist_ranked_tails() {
   fc -ln 1 -1 2>/dev/null | command tail -n "$depth" | __fzf_rtfm_rank_follow_lines "$how" "$want"
 }
 
+# stdin: `history 1` lines. sudo commands only, newest first, one each.
+__fzf_rtfm_sudo_history_tails_from() {
+  setopt localoptions noshwordsplit
+  command rg -F -- sudo | command awk '
+    {
+      line = $0
+      sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "", line)
+      while (line ~ /^: [0-9]+:[0-9]+;/)
+        sub(/^: [0-9]+:[0-9]+;/, "", line)
+      if (line !~ /^sudo([[:space:]]|$)/) next
+      sub(/^sudo[[:space:]]+/, "", line)
+      if (line == "") next
+      n++
+      lines[n] = line
+    }
+    END {
+      for (i = n; i >= 1; i--) {
+        if (seen[lines[i]]++) continue
+        print lines[i]
+      }
+    }
+  '
+}
+
+# history 1 | rg sudo, read from the history file so Tab does not lock it
+# or format every event. The fragment is not applied here; fzf fuzzy-matches it.
+__fzf_rtfm_sudo_history_tails() {
+  setopt localoptions noshwordsplit
+  local hist="${HISTFILE-}"
+  if [[ -n "$hist" && -r "$hist" ]]; then
+    command rg -N -- ';sudo([[:space:]]|$)' "$hist" | __fzf_rtfm_sudo_history_tails_from
+    return
+  fi
+  builtin fc -ln 1 2>/dev/null | __fzf_rtfm_sudo_history_tails_from
+}
+
+# sudo: history 1 | rg sudo, then PATH names.
+# Directories open only for /, ~, $HOME, or ./. The fragment is the fzf query.
+__fzf_rtfm_sudo_pick_lines() {
+  setopt localoptions noshwordsplit
+  {
+    __fzf_rtfm_sudo_history_tails
+    __fzf_tab_command_names
+  } | command awk 'NF && !seen[$0]++'
+}
+
 # History tails for the locked wrapper, then every PATH/builtin name.
 # The partial token is not applied here; fzf uses it only as the query.
 __fzf_rtfm_wrapper_pick_lines() {
   setopt localoptions noshwordsplit
   local wrapper="$1" tail name
   local -A seen
+  if [[ "$wrapper" == sudo ]]; then
+    __fzf_rtfm_sudo_pick_lines
+    return
+  fi
   while IFS= read -r tail; do
     [[ -n "$tail" ]] || continue
     seen[$tail]=1
@@ -2656,13 +2723,20 @@ __fzf_rtfm_cd_history_rows() {
 }
 
 # Insert the picked tail after the locked prefix (sudo, cd, …).
+# A directory stays open (sudo src/) so the next Tab can walk into it.
 __fzf_rtfm_apply_locked_rest() {
-  local picked="$1"
+  local picked="$1" trail=" "
   [[ -n "$picked" ]] || return 1
+  if [[ "$picked" == */ ]]; then
+    picked="$(__fzf_rtfm_resolve_path_pick "${picked%/}")"
+    picked="${picked%/}/"
+    picked="$(__fzf_rtfm_shell_quote_path "$picked")"
+    trail=""
+  fi
   if [[ -z "$prefix_rest" ]]; then
-    LBUFFER="${picked} "
+    LBUFFER="${picked}${trail}"
   else
-    LBUFFER="${prefix_rest} ${picked} "
+    LBUFFER="${prefix_rest} ${picked}${trail}"
   fi
   zle redisplay
 }
@@ -2672,26 +2746,23 @@ __fzf_tab_pick_command() {
   local q="$1" wrapper="${2-}"
   q="$(__fzf_rtfm_normalize_query "$q")"
   typeset -A score
-  local cnt w
-  while IFS=$'\t' read -r cnt w; do
-    [[ "$cnt" =~ ^[0-9]+$ ]] || continue
-    [[ -z "$w" ]] && continue
-    [[ "$w" == *']'* || "$w" == *'['* ]] && continue
-    case "$w" in
-      (*[^a-zA-Z0-9_.+:@%-]*) continue ;;
-    esac
-    score[$w]="$cnt"
-  done < <(__fzf_hist_first_word_counts)
-
-  local tmpall tie
+  local cnt w tmpall tie
   tmpall=$(mktemp "${TMPDIR:-/tmp}/fzf-tab-cmds.XXXXXX")
   tie=(--tiebreak=begin,length)
   if [[ -n "$wrapper" ]]; then
-    # History order is already frequency then recency. Do not re-sort it,
-    # and do not drop names that do not start with the query.
+    # history 1 | rg, then PATH. fzf fuzzy-matches the fragment. Do not re-sort.
     __fzf_rtfm_wrapper_pick_lines "$wrapper" >"$tmpall"
     tie=(--no-sort)
   else
+    while IFS=$'\t' read -r cnt w; do
+      [[ "$cnt" =~ ^[0-9]+$ ]] || continue
+      [[ -z "$w" ]] && continue
+      [[ "$w" == *']'* || "$w" == *'['* ]] && continue
+      case "$w" in
+        (*[^a-zA-Z0-9_.+:@%-]*) continue ;;
+      esac
+      score[$w]="$cnt"
+    done < <(__fzf_hist_first_word_counts)
     __fzf_tab_command_names | __fzf_tab_command_matches "$q" >"$tmpall"
   fi
 
@@ -2771,7 +2842,7 @@ __fzf_tab_path_token_dir_base() {
   local exp="${1-$lastw}"
   exp="$(__fzf_rtfm_shell_unquote "$exp")"
   [[ -z "$exp" ]] && exp='.'
-  [[ "$exp" == '~'* ]] && exp="${~exp}"
+  exp="$(__fzf_rtfm_expand_path_token "$exp")"
   if [[ -z "$lastw" ]]; then
     dir='.' base=''
   elif [[ "$exp" == */ || -d "$exp" ]]; then
@@ -2970,10 +3041,41 @@ __fzf_rtfm_filter_used_line_tokens() {
   return $ec
 }
 
+# $HOME and ${HOME}, with or without a path after them.
+__fzf_rtfm_is_home_ref() {
+  [[ "$1" == '$HOME' || "$1" == '$HOME/'* || "$1" == '${HOME}' || "$1" == '${HOME}/'* ]]
+}
+
+# Turn ~ and $HOME into a filesystem path. Other tokens are unchanged.
+__fzf_rtfm_expand_path_token() {
+  setopt localoptions noshwordsplit
+  local exp="$1"
+  case "$exp" in
+    '$HOME')
+      exp="${HOME}"
+      ;;
+    '$HOME/'*)
+      exp="${HOME}/${exp#\$HOME/}"
+      ;;
+    '${HOME}')
+      exp="${HOME}"
+      ;;
+    '${HOME}/'*)
+      exp="${HOME}/${exp#\$\{HOME\}/}"
+      ;;
+    '~'*)
+      exp="${~exp}"
+      ;;
+  esac
+  print -r -- "$exp"
+}
+
+# Directories open for /, /path, ~, $HOME, and ./.
 __fzf_last_word_is_pathlike() {
   local w
   w="$(__fzf_rtfm_shell_unquote "$1")"
   [[ -n "$w" ]] || return 1
+  __fzf_rtfm_is_home_ref "$w" && return 0
   [[ "$w" == /* || "$w" == ./ || "$w" == ./* || "$w" == ../ || "$w" == ../* || "$w" == '~'* || "$w" == */* ]]
 }
 
@@ -2990,6 +3092,7 @@ __fzf_rtfm_path_is_explicit() {
   setopt localoptions noshwordsplit
   local w
   w="$(__fzf_rtfm_shell_unquote "${1-$lastw}")"
+  __fzf_rtfm_is_home_ref "$w" && return 0
   [[ "$w" == /* || "$w" == '~'* || "$w" == */* ]]
 }
 
@@ -3023,8 +3126,7 @@ __fzf_rtfm_is_dir_prefix() {
   case "$w" in
     / | ./ | ../ | */) return 0 ;;
   esac
-  exp="$w"
-  [[ "$exp" == '~'* ]] && exp="${~exp}"
+  exp="$(__fzf_rtfm_expand_path_token "$w")"
   [[ -d "$exp" ]]
 }
 

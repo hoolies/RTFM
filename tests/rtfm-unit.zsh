@@ -785,6 +785,24 @@ assert_ok 'dot-slash is a directory prefix' '__fzf_rtfm_is_dir_prefix'
 lastw='../'
 assert_ok 'dot-dot-slash is a directory prefix' '__fzf_rtfm_is_dir_prefix'
 assert_ok 'tilde is pathlike' '__fzf_last_word_is_pathlike "~"'
+assert_ok 'slash starts directories' '__fzf_last_word_is_pathlike "/"'
+assert_ok 'absolute path starts directories' '__fzf_last_word_is_pathlike "/usr/bin"'
+assert_ok 'dot-slash starts directories' '__fzf_last_word_is_pathlike "./"'
+_home_tok='$HOME'
+assert_ok 'HOME starts directories' '__fzf_last_word_is_pathlike "$_home_tok"'
+_home_tok='$HOME/bin'
+assert_ok 'HOME with a path starts directories' '__fzf_last_word_is_pathlike "$_home_tok"'
+assert_ok 'a command fragment does not start directories' '! __fzf_last_word_is_pathlike "xbp"'
+_saved_home="$HOME"
+HOME=/tmp
+lastw='$HOME'
+dir='' base='stale'
+__fzf_tab_path_token_dir_base
+assert_ok 'HOME lists that directory' '[[ "$dir" == /tmp && -z "$base" ]]'
+lastw='$HOME/no-such'
+__fzf_tab_path_token_dir_base
+assert_ok 'HOME/path lists inside HOME' '[[ "$dir" == /tmp && "$base" == no-such ]]'
+HOME="$_saved_home"
 assert_ok 'quote leaves a builtin name alone' \
   '[[ "$(__fzf_rtfm_shell_quote_path "[[")" == "[[" ]]'
 assert_ok 'quote leaves g++ alone' \
@@ -1237,12 +1255,37 @@ assert_ok 'cd history keeps the directory and ranks repeats first' \
   '[[ "${_cd_hist%%$'\''\n'\''*}" == /etc ]]'
 assert_ok 'cd history includes pushd' \
   'print -r -- "$_cd_hist" | command awk '\''$0=="/tmp"{found=1} END{exit !found}'\'
+_sudo_fast="$(printf '%s\n' \
+  '    1  ls' \
+  '    2  sudo xbps-install -Suvy' \
+  '    3  echo sudo' \
+  '    4  sudo xbps-query' \
+  '    5  sudo xbps-install -Suvy' | __fzf_rtfm_sudo_history_tails_from)"
+assert_ok 'history 1 | rg sudo keeps the newest sudo command first' \
+  'print -r -- "$_sudo_fast" | command awk '\''NR==1 && $0=="xbps-install -Suvy" {found=1} END{exit !found}'\'''
+assert_ok 'history 1 | rg sudo drops lines that only mention sudo' \
+  'print -r -- "$_sudo_fast" | command awk '\''$0=="echo sudo" {found=1} END{exit found}'\'''
+_sudo_file="$(printf '%s\n' ': 9:0;: 8:0;sudo xbps-install -Suvy' ': 9:0;echo sudo' | __fzf_rtfm_sudo_history_tails_from)"
+assert_ok 'history file lines keep the sudo command' \
+  '[[ "$_sudo_file" == "xbps-install -Suvy" ]]'
 prefix_rest='sudo'
 lastw='xbp'
 LBUFFER='sudo xbp'
 __fzf_rtfm_apply_locked_rest 'xbps-install -Suvy'
 assert_ok 'locked sudo insert keeps sudo and replaces the fragment' \
   '[[ "$LBUFFER" == "sudo xbps-install -Suvy " ]]'
+lastw='x'
+__fzf_rtfm_apply_locked_rest 'src/'
+assert_ok 'a sudo directory stays open without a trailing space' \
+  '[[ "$LBUFFER" == "sudo src/" ]]'
+prefix_rest='sudo'
+assert_ok 'sudo keeps a picked directory open for the next Tab' \
+  '__fzf_rtfm_dir_pick_stays_open'
+prefix_rest='ls'
+assert_ok 'a normal command still finishes a directory pick' \
+  '! __fzf_rtfm_dir_pick_stays_open'
+prefix_rest='sudo'
+lastw='xbp'
 prefix_rest='cd'
 lastw='x'
 LBUFFER='cd x'
