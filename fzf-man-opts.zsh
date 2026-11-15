@@ -55,13 +55,17 @@
 # - Wrappers skipped, including their flags and env NAME=value words:
 #   sudo doas command builtin env time nice nohup
 # - Special parsers: ip, docker, sv (then files by the same usage rule)
-# - No Alt-m bind. One picker per Tab (directory Tab stays inside that picker).
+# - No Alt-m bind. A leftover RTFM widget on Alt-m (fzf_man_opts_widget) is
+#   removed. Any other Alt-m binding is left in place.
+# - One picker per Tab (directory Tab stays inside that picker).
+# - This plugin owns Tab (^I). An empty picker falls through to the widget
+#   that was bound before RTFM took the key.
 # - Uses man pages (and sub-man pages like git-status / git-commit) when available
 # - Otherwise falls back to `binary --help` / `binary -h`
 # - Also parses Commands / Available Commands / subcommands from --help
 #   (pip, uv, podman, clap/cobra/argparse) so verbs are not dropped when the
 #   page has no cmd-* man topics. Nested `cmd sub --help` uses the same parse.
-# - UI: left token, right description (man text, or size+permissions for files)
+# - UI: left token, right preview (man description, or `ls -ld` for a path)
 # - Special cases:
 #   * ip(8): uses OBJECT list from ip(8) plus options from per-object man pages (ip-<object>)
 #   * sv(8) (runit): OPTIONS + verbs first; after a verb, services under $SVDIR (/service, /var/service)
@@ -71,11 +75,12 @@
 # - UI:
 #   * Centered floating fzf window with rounded border and margin
 #   * Left column (20% area): option/subcommand token (fuzzy searched)
-#   * Right column (80% preview): description text (preview only, not searched)
+#   * Right column (80% preview): man description, or `ls -ld` for a path (not searched)
 #   * Keymaps:
 #       arrows / Ctrl-J / Ctrl-K to move
 #       Left/Right or Ctrl-H/Ctrl-L to scroll preview up/down
-#       Tab: enter a non-empty directory (depth 1); insert a file/option/empty-dir and stay open
+#       Tab: lock a non-empty directory and fuzzy-match __fzf_rtfm_tree_depth
+#            levels inside it; insert a file/option/empty-dir and stay open
 #       Alt-.: toggle hidden names (dotfiles; fzf cannot bind Ctrl-.)
 #       Ctrl-f: (options view only) type a case-sensitive regex in the input line (regex> );
 #               Enter filters the list to all matching options/args; n / N|p move among them;
@@ -88,13 +93,16 @@
 # Diagnostic (after source):  fzf_diagnose_cmd git   # or __fzf_diagnose_cmd sv
 # If fzf opens but typing does not appear in the query:  fzf_rtfm_diagnose  (paste output when asking for help)
 #
-# If Tab still runs only stock completion, compinit may have rebound ^I after this file;
-# add at the very end of .zshrc:  fzf_rtfm_rebind_tab
+# This file binds Tab. compinit, fzf-tab, or another completion plugin can rebind
+# ^I after it. Add at the very end of .zshrc:  fzf_rtfm_rebind_tab
 #
 # In tmux, if typing in fzf still fails:  export FZF_RTFM_USE_TMUX=1  (uses fzf-tmux -d 90%)
 #
 # Optional env: FZF_RTFM_HIST_DEPTH (default 4000) caps fc lines for first-token command-picker history stats;
 #               FZF_RTFM_NO_PATH_SCHEME=1 disables --scheme path for very old fzf.
+#               __fzf_rtfm_tree_depth (default 3) is the directory fuzzy depth. / stays 1.
+#               Set it before sourcing; a later source keeps the value.
+#               fzf_rtfm_clear_cache drops cached man/--help rows for this shell.
 
 # ---------- Basic helpers ----------
 __fzf_is_empty() { [[ -z "$1" ]]; }
@@ -235,7 +243,7 @@ HOW TO USE
 
   Typed directory (src/, /)
     A path with no / and no leading ~ starts in the current directory
-    and fuzzy-matches three levels deep (directories and files).
+    and fuzzy-matches the directory depth (default three levels).
     Typing src/ or Tab on a subdirectory locks that directory as the
     root at the same depth. cd and pushd list directories only.
     Enter on a directory inserts it with a trailing space so the next
@@ -252,8 +260,9 @@ KEYS INSIDE FZF
   arrows / Ctrl-j / Ctrl-k   Move selection
   Left/Right or Ctrl-h/l     Scroll the preview pane
   Tab                        Non-empty directory: lock it, then
-                             fuzzy-match three levels deep inside it
-                             (files included for path commands).
+                             fuzzy-match the directory depth inside it
+                             (default three; files included for path
+                             commands).
                              File, option, or empty directory: insert
                              it and keep the picker open for the next
                              token.
@@ -274,7 +283,8 @@ KEYS INSIDE FZF
 
 PREVIEW
   Options/arguments: man/--help description
-  Paths: ls -ld plus file contents (directories list children)
+  Paths: ls -ld only (name, permissions, size). File contents and
+  directory listings are not shown.
 
 NOTES
   Wrappers (sudo, doas, command, …) are skipped so Tab sees the real command.
@@ -1808,6 +1818,13 @@ __fzf_rtfm_man_options_from_topic() {
 typeset -gA __fzf_rtfm_entry_cache
 typeset -gA __fzf_rtfm_wants_files_cache
 
+# Drop parsed man/--help rows and the "wants files" notes for this shell.
+fzf_rtfm_clear_cache() {
+  emulate -L zsh
+  __fzf_rtfm_entry_cache=()
+  __fzf_rtfm_wants_files_cache=()
+}
+
 # Remember whether a topic's SYNOPSIS asks for a file. 1 = yes, 0 = no.
 # A later "no" must not wipe a "yes" already recorded from the man page.
 __fzf_rtfm_note_wants_files() {
@@ -2452,6 +2469,46 @@ __fzf_hist_first_word_counts() {
     }'
 }
 
+# Tab installs a short-lived INT/QUIT trap so a cancelled picker still
+# deletes its temp files. Push the caller's traps first and pop them in the
+# fin helper.
+# Do not set or clear EXIT. Inside a function, `trap` does not list an EXIT
+# trap that was set outside, so there is no way to put that trap back.
+# `trap - EXIT` would drop it for the rest of the shell.
+# zsh's `trap` listing is one shell command per line (`trap -- body SIG`).
+# A command substitution cannot see it (the subshell has no traps), so the
+# snapshot is written to a file and read back in this shell.
+typeset -ga __fzf_rtfm_saved_trap_list=()
+
+__fzf_rtfm_trap_push() {
+  # nolocaltraps: emulate -L would hide the caller's INT/QUIT traps.
+  setopt localoptions noshwordsplit nolocaltraps
+  local f listed
+  f="$(command mktemp "${TMPDIR:-/tmp}/fzf-rtfm-trap.XXXXXX")" || {
+    __fzf_rtfm_saved_trap_list+=("")
+    return 0
+  }
+  builtin trap >"$f" || true
+  listed="$(<"$f")"
+  command rm -f -- "$f"
+  __fzf_rtfm_saved_trap_list+=("$listed")
+}
+
+__fzf_rtfm_trap_pop() {
+  setopt localoptions noshwordsplit nolocaltraps
+  (( ${#__fzf_rtfm_saved_trap_list} )) || return 0
+  local saved="${__fzf_rtfm_saved_trap_list[-1]}" line
+  local -a lines
+  __fzf_rtfm_saved_trap_list[-1]=()
+  builtin trap - INT QUIT
+  [[ -n $saved ]] || return 0
+  lines=("${(@f)saved}")
+  for line in "${lines[@]}"; do
+    [[ -n $line ]] || continue
+    eval "builtin $line"
+  done
+}
+
 __fzf_tab_pick_command() {
   setopt localoptions noshwordsplit
   local q="$1"
@@ -2474,14 +2531,16 @@ __fzf_tab_pick_command() {
 
   local pick fzf_ec=0
   local -i __fzf_pick_cmd_done=0
+  __fzf_rtfm_trap_push
   __fzf_pick_cmd_fin() {
     ((__fzf_pick_cmd_done)) && return 0
     __fzf_pick_cmd_done=1
     command rm -f "$tmpall"
     __fzf_rtfm_zle_parent_tty_restore
     __fzf_tty_refreeze
+    __fzf_rtfm_trap_pop
   }
-  trap '__fzf_pick_cmd_fin' EXIT INT QUIT
+  trap '__fzf_pick_cmd_fin' INT QUIT
 
   __fzf_tty_unfreeze
   __fzf_rtfm_zle_parent_tty_prepare
@@ -2508,7 +2567,6 @@ __fzf_tab_pick_command() {
     exit "$fzf_ec"
   ) || fzf_ec=$?
 
-  trap - EXIT INT QUIT
   __fzf_pick_cmd_fin
   (( fzf_ec != 0 )) && return 2
   [[ -z "$pick" ]] && return 2
@@ -2744,7 +2802,10 @@ __fzf_last_word_is_pathlike() {
 
 # How far directory fuzzy walks from the cwd or a locked directory. / stays one level.
 # cd/pushd list directories only; other path commands list files too.
-typeset -g __fzf_rtfm_tree_depth=3
+# Keep a value set before this file is sourced.
+if [[ -z ${__fzf_rtfm_tree_depth-} ]]; then
+  typeset -g __fzf_rtfm_tree_depth=3
+fi
 
 # True when the token names a path outright: /…, ~…, or anything with a slash.
 # A bare name (src) is not explicit, so cp starts in the current directory.
@@ -3182,6 +3243,7 @@ __fzf_pick_mixed() {
   fi
 
   local -i __fzf_mixed_done=0
+  __fzf_rtfm_trap_push
   __fzf_mixed_fin() {
     ((__fzf_mixed_done)) && return 0
     __fzf_mixed_done=1
@@ -3191,8 +3253,9 @@ __fzf_pick_mixed() {
       "$preview_out" "$focus_script"
     __fzf_rtfm_zle_parent_tty_restore
     __fzf_tty_refreeze
+    __fzf_rtfm_trap_pop
   }
-  trap '__fzf_mixed_fin' EXIT INT QUIT
+  trap '__fzf_mixed_fin' INT QUIT
 
   __fzf_tty_unfreeze
   __fzf_rtfm_zle_parent_tty_prepare
@@ -3217,7 +3280,6 @@ __fzf_pick_mixed() {
     exit "$fzf_ec"
   ) || fzf_ec=$?
 
-  trap - EXIT INT QUIT
   __fzf_mixed_fin
   (( fzf_ec != 0 )) && return 2
   [[ -z "$selection" ]] && return 2
@@ -3635,10 +3697,25 @@ __fzf_rtfm_fallback_tab() {
   zle "$w" 2>/dev/null || zle expand-or-complete
 }
 
+# Drop Alt-m only when it still runs an RTFM widget (the old fzf_man_opts_widget).
+__fzf_rtfm_unbind_own_meta_m() {
+  local line w
+  line="$(bindkey '^[m' 2>/dev/null)" || return 0
+  [[ -n "$line" ]] || return 0
+  w="${${(z)line}[2]}"
+  w="${w#\"}"
+  w="${w%\"}"
+  case "$w" in
+    fzf_man_opts_widget|fzf_rtfm_*|fzf_tab_unified_*|__fzf_*)
+      bindkey -r '^[m' 2>/dev/null || true
+      ;;
+  esac
+}
+
 fzf_rtfm_rebind_tab() {
   __fzf_rtfm_capture_prev_tab
   bindkey '^I' fzf_tab_unified_widget
-  bindkey -r '^[m' 2>/dev/null || true
+  __fzf_rtfm_unbind_own_meta_m
 }
 
 zle -N fzf_tab_unified_widget fzf_tab_unified_impl
@@ -3648,4 +3725,4 @@ __fzf_rtfm_untrace
 
 __fzf_rtfm_capture_prev_tab
 bindkey '^I' fzf_tab_unified_widget
-bindkey -r '^[m' 2>/dev/null || true
+__fzf_rtfm_unbind_own_meta_m
