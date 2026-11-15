@@ -471,6 +471,10 @@ __fzf_rtfm_write_focus_script() {
     __fzf_rtfm_sh_set statefile "$state"
     print -r 'tok=$1'
     print -r 'kind=$2'
+    print -r 'if [ "$kind" = h ]; then'
+    print -r '  printf "%s\n" "$tok" > "$preview_out"'
+    print -r '  exit 0'
+    print -r 'fi'
     print -r 'dir=$(sed -n "1p" "$statefile" 2>/dev/null)'
     print -r '[ -n "$dir" ] || dir=.'
     print -r 'if [ "$kind" != f ]; then'
@@ -509,8 +513,8 @@ __fzf_rtfm_write_transformer() {
     print -r 'kind=$2'
     print -r 'dir=$(sed -n "1p" "$statefile")'
     print -r '[ -n "$dir" ] || dir=.'
-    # A command or subcommand is inserted; do not zoom into a same-named directory.
-    print -r 'if [ "$kind" = m ]; then'
+    # A command, history tail, or subcommand is inserted; do not zoom.
+    print -r 'if [ "$kind" = m ] || [ "$kind" = h ]; then'
     print -r '  printf "accept\n"'
     print -r '  exit 0'
     print -r 'fi'
@@ -2509,9 +2513,163 @@ __fzf_rtfm_trap_pop() {
   done
 }
 
+# Wrapper (sudo, doas, …) while the next word is still the command name.
+# `sudo` alone is still the wrapper word. `sudo ` and `sudo xbp` lock sudo.
+__fzf_rtfm_locked_wrapper() {
+  setopt localoptions noshwordsplit
+  local -a words
+  local first scan idx
+  local trailing=0
+  [[ "$LBUFFER" == *[[:space:]] ]] && trailing=1
+  words=("${(@f)$( __fzf_rtfm_wsplit "$LBUFFER" )}")
+  (( ${#words} )) || return 1
+  first="${words[1]}"
+  __fzf_rtfm_is_wrapper "$first" || return 1
+  scan="$(__fzf_rtfm_scan_command_words "${words[@]}")" || true
+  case "$scan" in
+    nocmd)
+      (( trailing )) || return 1
+      ;;
+    cmd\ *)
+      (( trailing )) && return 1
+      idx="${scan#cmd }"
+      (( idx > 1 && idx == ${#words} )) || return 1
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  print -r -- "$first"
+}
+
+# Words $1..end joined with a space. Each word is shell-quoted.
+__fzf_rtfm_words_from() {
+  setopt localoptions noshwordsplit
+  local -i start="$1" i
+  local out="" piece
+  shift
+  (( start >= 1 )) || return 1
+  for (( i = start; i <= $#; i++ )); do
+    piece="${(q)@[i]}"
+    if [[ "$piece" == \\~* && "${@[i]}" == '~'* ]]; then
+      piece="~${piece#\\~}"
+    fi
+    [[ -n "$out" ]] && out+=" "
+    out+="$piece"
+  done
+  [[ -n "$out" ]] || return 1
+  print -r -- "$out"
+}
+
+# stdin: history lines, oldest first.
+# $1 = cmd (from the real command word) or args (after cd/pushd).
+# $2 = required first word, or "cd" to allow cd and pushd.
+# stdout: unique tails, most frequent first, then most recent.
+__fzf_rtfm_rank_follow_lines() {
+  setopt localoptions noshwordsplit noglob
+  local how="$1" want="$2" line rest first scan
+  local -a words
+  local -i n=0 idx
+  local raw ranked
+  raw="$(mktemp "${TMPDIR:-/tmp}/fzf-rtfm-hist.XXXXXX")" || return 1
+  while IFS= read -r line; do
+    n+=1
+    [[ -n "${line//[[:space:]]/}" ]] || continue
+    line="${line//$'\t'/ }"
+    words=("${(@f)$( __fzf_rtfm_wsplit "$line" )}")
+    (( ${#words} )) || continue
+    first="${words[1]}"
+    if [[ "$want" == cd ]]; then
+      [[ "$first" == cd || "$first" == pushd ]] || continue
+    else
+      [[ "$first" == "$want" ]] || continue
+    fi
+    scan="$(__fzf_rtfm_scan_command_words "${words[@]}")" || continue
+    [[ "$scan" == cmd\ * ]] || continue
+    idx="${scan#cmd }"
+    if [[ "$how" == args ]]; then
+      rest="$(__fzf_rtfm_words_from $((idx + 1)) "${words[@]}")" || continue
+    else
+      rest="$(__fzf_rtfm_words_from "$idx" "${words[@]}")" || continue
+    fi
+    print -r -- "${n}"$'\t'"${rest}"
+  done >"$raw"
+  ranked="$(command awk -F '\t' '
+    {
+      idx = $1 + 0
+      rest = substr($0, length($1) + 2)
+      if (rest == "") next
+      freq[rest]++
+      if (idx >= rec[rest]) rec[rest] = idx
+    }
+    END {
+      for (r in freq)
+        printf "%09d\t%09d\t%s\n", freq[r], rec[r], r
+    }
+  ' "$raw" | command sort -t $'\t' -k1,1nr -k2,2nr | command cut -f3-)"
+  command rm -f -- "$raw"
+  [[ -n "$ranked" ]] || return 0
+  print -r -- "$ranked"
+}
+
+__fzf_rtfm_hist_ranked_tails() {
+  setopt localoptions noshwordsplit
+  local how="$1" want="$2" depth="${FZF_RTFM_HIST_DEPTH:-4000}"
+  [[ "$depth" =~ ^[0-9]+$ ]] || depth=4000
+  fc -ln 1 -1 2>/dev/null | command tail -n "$depth" | __fzf_rtfm_rank_follow_lines "$how" "$want"
+}
+
+# History tails for the locked wrapper, then every PATH/builtin name.
+# The partial token is not applied here; fzf uses it only as the query.
+__fzf_rtfm_wrapper_pick_lines() {
+  setopt localoptions noshwordsplit
+  local wrapper="$1" tail name
+  local -A seen
+  while IFS= read -r tail; do
+    [[ -n "$tail" ]] || continue
+    seen[$tail]=1
+    print -r -- "$tail"
+  done < <(__fzf_rtfm_hist_ranked_tails cmd "$wrapper")
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    [[ -n "${seen[$name]-}" ]] && continue
+    print -r -- "$name"
+  done < <(__fzf_tab_command_names)
+}
+
+# cd/pushd history as picker rows: display is the part after cd/pushd.
+__fzf_rtfm_cd_history_rows_from() {
+  setopt localoptions noshwordsplit
+  local tail
+  while IFS= read -r tail; do
+    [[ -n "$tail" ]] || continue
+    print -r -- "${tail}"$'\th\t'"cd ${tail}"
+  done
+}
+
+__fzf_rtfm_cd_history_rows() {
+  setopt localoptions noshwordsplit
+  local rows
+  rows="$(__fzf_rtfm_hist_ranked_tails args cd | __fzf_rtfm_cd_history_rows_from)" || rows=""
+  [[ -n "$rows" ]] || return 0
+  print -r -- "$rows"
+}
+
+# Insert the picked tail after the locked prefix (sudo, cd, …).
+__fzf_rtfm_apply_locked_rest() {
+  local picked="$1"
+  [[ -n "$picked" ]] || return 1
+  if [[ -z "$prefix_rest" ]]; then
+    LBUFFER="${picked} "
+  else
+    LBUFFER="${prefix_rest} ${picked} "
+  fi
+  zle redisplay
+}
+
 __fzf_tab_pick_command() {
   setopt localoptions noshwordsplit
-  local q="$1"
+  local q="$1" wrapper="${2-}"
   q="$(__fzf_rtfm_normalize_query "$q")"
   typeset -A score
   local cnt w
@@ -2525,9 +2683,17 @@ __fzf_tab_pick_command() {
     score[$w]="$cnt"
   done < <(__fzf_hist_first_word_counts)
 
-  local tmpall
+  local tmpall tie
   tmpall=$(mktemp "${TMPDIR:-/tmp}/fzf-tab-cmds.XXXXXX")
-  __fzf_tab_command_names | __fzf_tab_command_matches "$q" >"$tmpall"
+  tie=(--tiebreak=begin,length)
+  if [[ -n "$wrapper" ]]; then
+    # History order is already frequency then recency. Do not re-sort it,
+    # and do not drop names that do not start with the query.
+    __fzf_rtfm_wrapper_pick_lines "$wrapper" >"$tmpall"
+    tie=(--no-sort)
+  else
+    __fzf_tab_command_names | __fzf_tab_command_matches "$q" >"$tmpall"
+  fi
 
   local pick fzf_ec=0
   local -i __fzf_pick_cmd_done=0
@@ -2547,19 +2713,23 @@ __fzf_tab_pick_command() {
   __fzf_rtfm_drain_tty_input
   pick=$(
     __fzf_rtfm_stty_for_fzf
-    local sc
-    while IFS= read -r cmd; do
-      [[ -z "$cmd" ]] && continue
-      sc="${score[$cmd]:-0}"
-      printf $'%s\t%05d\n' "$cmd" "$sc"
-    done <"$tmpall" | command sort -t $'\t' -k2,2nr -k1,1f | __fzf_rtfm_fzf_exec \
+    if [[ -n "$wrapper" ]]; then
+      command cat -- "$tmpall"
+    else
+      local sc
+      while IFS= read -r cmd; do
+        [[ -z "$cmd" ]] && continue
+        sc="${score[$cmd]:-0}"
+        printf $'%s\t%05d\n' "$cmd" "$sc"
+      done <"$tmpall" | command sort -t $'\t' -k2,2nr -k1,1f
+    fi | __fzf_rtfm_fzf_exec \
       --ansi \
       "${__fzf_rtfm_fzf_window_common[@]}" \
       --prompt='cmd> ' \
       --delimiter=$'\t' \
       --with-nth=1 \
       --nth=1 \
-      --tiebreak=begin,length \
+      "${tie[@]}" \
       "${__fzf_rtfm_fzf_binds_basic[@]}" \
       --query="$q"
     fzf_ec=${pipestatus[-1]}
@@ -2576,17 +2746,24 @@ __fzf_tab_pick_command() {
 
 __fzf_tab_try_command() {
   __fzf_tab_completing_command_name || return 1
-  local q="$lastw"
-  local -a matches
-  matches=(${(f)"$(__fzf_tab_command_names | __fzf_tab_command_matches "$q")"})
-  if [[ -n "$q" ]] && (( ${#matches} == 1 )); then
-    __fzf_apply_pick "${matches[1]}"
-    return 0
+  local q="$lastw" wrapper=""
+  wrapper="$(__fzf_rtfm_locked_wrapper)" || wrapper=""
+  if [[ -z "$wrapper" ]]; then
+    local -a matches
+    matches=(${(f)"$(__fzf_tab_command_names | __fzf_tab_command_matches "$q")"})
+    if [[ -n "$q" ]] && (( ${#matches} == 1 )); then
+      __fzf_apply_pick "${matches[1]}"
+      return 0
+    fi
   fi
   local picked rc
-  picked="$(__fzf_tab_pick_command "$q")"
+  picked="$(__fzf_tab_pick_command "$q" "$wrapper")"
   rc=$?
-  __fzf_tab_finish_fzf_pick "$rc" "$picked" __fzf_apply_pick || return
+  if [[ -n "$wrapper" ]]; then
+    __fzf_tab_finish_fzf_pick "$rc" "$picked" __fzf_rtfm_apply_locked_rest || return
+  else
+    __fzf_tab_finish_fzf_pick "$rc" "$picked" __fzf_apply_pick || return
+  fi
 }
 
 __fzf_tab_path_token_dir_base() {
@@ -3320,6 +3497,10 @@ __fzf_apply_mixed_pick() {
     __fzf_apply_dir_pick "$tok"
     return
   fi
+  if [[ "$kind" == h ]]; then
+    __fzf_rtfm_apply_locked_rest "$tok"
+    return
+  fi
   if [[ "$kind" == m ]]; then
     tok="$(__fzf_rtfm_first_option_form "$tok")"
     parsed="$(__fzf_get_cmd_and_sub)" || parsed=""
@@ -3595,9 +3776,17 @@ __fzf_tab_try_rtfm() {
       dir='.' base=''
       __fzf_tab_path_token_dir_base
       __fzf_rtfm_anchor_cwd_token || true
-      local _cdepth
+      local _cdepth _cdhist
       _cdepth="$(__fzf_rtfm_list_depth_for "$dir")"
       file_rows="$(__fzf_tab_immediate_file_rows "$dir" dirs "$_cdepth" 1)"
+      # Bare cd/pushd fragment stays a query. History of cd and pushd
+      # comes first; deleting the query shows that history and the dirs.
+      if ! __fzf_rtfm_path_is_explicit "$lastw"; then
+        _cdhist="$(__fzf_rtfm_cd_history_rows)" || _cdhist=""
+        if [[ -n "$_cdhist" ]]; then
+          file_rows="$(printf '%s\n%s\n' "$_cdhist" "$file_rows")"
+        fi
+      fi
     fi
   else
     if (( !path_only )) && [[ -n "$entries" ]]; then

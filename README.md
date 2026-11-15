@@ -76,9 +76,13 @@ $ ls <Tab>
 
 ```text
 $ sudo docker ps <Tab>   → skips sudo; shows docker-ps options
+$ sudo xbp<Tab>          → history lines that start with sudo, then PATH names
+                           xbp is only the filter; delete it to see the rest
 $ ip addr <Tab>          → ip-address man options / verbs
 $ sv status <Tab>        → services under $SVDIR
 ```
+
+Accepting a history line keeps `sudo` and inserts the rest (`xbps-install -Suvy`). The same lock applies to `cd` and `pushd`: past `cd` and `pushd` lines come first, then directories, and the fragment you typed is only the filter.
 
 ### In-picker help
 

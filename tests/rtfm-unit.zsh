@@ -949,6 +949,8 @@ __fzf_rtfm_write_focus_script "$_focus" "$_man" "$_pout" "$_st"
 command chmod +x "$_tr" "$_tg" "$_focus"
 _zoom="$(command sh "$_tr" build m)"
 assert_ok 'Tab on a subcommand accepts it' '[[ "$_zoom" == accept ]]'
+_zoom="$(command sh "$_tr" "/etc" h)"
+assert_ok 'Tab on a history row accepts it' '[[ "$_zoom" == accept ]]'
 assert_ok 'Tab on a subcommand does not enter a same-named directory' \
   '[[ "$(command sed -n 1p "$_st")" == "'"$_fx"'" ]]'
 _zoom="$(command sh "$_tr" "$_fx/note.txt" f)"
@@ -1212,6 +1214,56 @@ assert_ok 'cd src/ fuzzy-matches nested directories' \
 assert_ok 'cd src/ does not list files' \
   '! command awk -F "\t" '\''$1=="file"{found=1} END{exit !found}'\'' "$_tree/out/file_rows"'
 command rm -rf "$_tree"
+
+# --- locked sudo/cd history tails ---
+_sudo_hist="$(printf '%s\n' \
+  'sudo ls' \
+  'sudo xbps-install -Suvy' \
+  'ls -l' \
+  'sudo xbps-install -Suvy' \
+  'sudo xbps-query' | __fzf_rtfm_rank_follow_lines cmd sudo)"
+assert_ok 'sudo history keeps the command and its arguments' \
+  '[[ "${_sudo_hist%%$'\''\n'\''*}" == "xbps-install -Suvy" ]]'
+assert_ok 'sudo history ranks a repeated line before a single one' \
+  'print -r -- "$_sudo_hist" | command awk '\''NR==1 && $0=="xbps-install -Suvy" {a=1} NR==2 && $0=="xbps-query" {b=1} END{exit !(a && b)}'\'
+assert_ok 'sudo history ignores lines that do not start with sudo' \
+  '[[ "$_sudo_hist" != *ls\ -l* ]]'
+_cd_hist="$(printf '%s\n' \
+  'cd /etc' \
+  'ls /tmp' \
+  'pushd /tmp' \
+  'cd /etc' | __fzf_rtfm_rank_follow_lines args cd)"
+assert_ok 'cd history keeps the directory and ranks repeats first' \
+  '[[ "${_cd_hist%%$'\''\n'\''*}" == /etc ]]'
+assert_ok 'cd history includes pushd' \
+  'print -r -- "$_cd_hist" | command awk '\''$0=="/tmp"{found=1} END{exit !found}'\'
+prefix_rest='sudo'
+lastw='xbp'
+LBUFFER='sudo xbp'
+__fzf_rtfm_apply_locked_rest 'xbps-install -Suvy'
+assert_ok 'locked sudo insert keeps sudo and replaces the fragment' \
+  '[[ "$LBUFFER" == "sudo xbps-install -Suvy " ]]'
+prefix_rest='cd'
+lastw='x'
+LBUFFER='cd x'
+__fzf_rtfm_apply_locked_rest '/etc'
+assert_ok 'locked cd insert keeps cd and replaces the fragment' \
+  '[[ "$LBUFFER" == "cd /etc " ]]'
+LBUFFER='sudo xbp'
+assert_ok 'sudo xbp locks the wrapper sudo' \
+  '[[ "$(__fzf_rtfm_locked_wrapper)" == sudo ]]'
+LBUFFER='sudo '
+assert_ok 'sudo followed by a space locks the wrapper' \
+  '[[ "$(__fzf_rtfm_locked_wrapper)" == sudo ]]'
+LBUFFER='sudo'
+assert_ok 'the word sudo itself does not lock yet' \
+  '! __fzf_rtfm_locked_wrapper'
+LBUFFER='xbps-install'
+assert_ok 'a bare command does not lock a wrapper' \
+  '! __fzf_rtfm_locked_wrapper'
+_cd_rows="$(printf '%s\n' 'cd /etc' 'pushd /tmp' | __fzf_rtfm_rank_follow_lines args cd | __fzf_rtfm_cd_history_rows_from)"
+assert_ok 'cd history row is kind h and keeps the path as the token' \
+  'print -r -- "$_cd_rows" | command awk -F "\t" '\''$1=="/etc" && $2=="h" {found=1} END{exit !found}'\'''
 
 # --- cache clear and trap restore ---
 __fzf_rtfm_entry_cache[rtfm-probe]=$'\t'
