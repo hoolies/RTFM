@@ -54,13 +54,13 @@ $ git status<Tab>        → git-status man options
 ### Paths when they matter
 
 ```text
-$ cat <Tab>              → options + files/dirs in the cwd (and /)
-$ cat /<Tab>             → directories under / only (no man noise)
-$ cd src/<Tab>           → directories under src/ only
+$ cat <Tab>              → options + files/dirs, three levels from the cwd (and /)
+$ cat /<Tab>             → directories one level under / only (no man noise)
+$ cd src/<Tab>           → directories under src/, three levels
 $ mv <Tab>               → pick src, Tab again for dst (stays open)
 ```
 
-Zoom into a directory with **Tab**: the list shows **child names only** (`file`, `nested`), not `src/file`. Insert still uses the full path.
+A path with no slash starts in the current directory and fuzzy-matches three levels. A nested file shows up as `src/nested/deep`. **Tab** on a non-empty directory locks that directory: the next list is relative to it (`nested/deep`, not `src/nested/deep`). Insert still uses the full path. `/` stays one level of directories.
 
 ### Regex hunt inside options
 
@@ -92,9 +92,9 @@ Press **?** inside any picker for a short key guide (**q** to close).
 |------|----------|
 | **Commands** | Tab on the first word → PATH executables + selected builtins; one match chains into options in the same Tab |
 | **Options / args** | From **man** when possible, else `--help` / `-h`; sub-man pages like `git-status` |
-| **Paths** | Mixed in when usage looks like it takes a file; depth-1 browse; zoom with Tab |
+| **Paths** | Mixed in when usage looks like it takes a file. Fuzzy-match `__fzf_rtfm_tree_depth` levels from the cwd or a locked directory (default 3). `/` stays one level. Tab locks a directory |
 | **Already used** | Options and path tokens already on the line are dropped from the next picker |
-| **Preview** | Man/help text for options; `ls -ld` + contents for files; directory listing for dirs. Contents of `.env`, keys, and similar names are not shown |
+| **Preview** | Man/help description for options. A path shows `ls -ld` only: name, permissions, and size. File contents and directory listings are not shown |
 | **Safety** | Enter only inserts; Esc aborts; never executes the line |
 
 ---
@@ -109,13 +109,17 @@ Press **?** inside any picker for a short key guide (**q** to close).
 - **man** and **col**
 - Optional: **less** / **more**, **fzf-tmux**, **timeout**
 
+RTFM takes **Tab**. It replaces stock completion and other Tab plugins, including fzf-tab. The menus are not combined. When RTFM has nothing to insert, Tab falls through to the widget that was bound when RTFM took the key, usually `expand-or-complete`. fzf’s own keys (Ctrl-t, Ctrl-r, Alt-c) stay as they are.
+
+`compinit` or another plugin can bind Tab again after this file loads. Call `fzf_rtfm_rebind_tab` at the **end** of `~/.zshrc`.
+
 ### Plain `source`
 
 ```zsh
 # ~/.zshrc: use your real clone path
 source ~/src/RTFM/rtfm.plugin.zsh
 
-# If fzf --zsh or compinit rebinds Tab, put this last:
+# After compinit and any other Tab plugin:
 fzf_rtfm_rebind_tab
 ```
 
@@ -126,14 +130,16 @@ git clone https://github.com/hoolies/RTFM.git \
   ${ZSH_CUSTOM:-~/.oh-my-zsh/custom}/plugins/rtfm
 ```
 
-Add `rtfm` to `plugins=(…)` in `~/.zshrc`.
+Add `rtfm` after other completion plugins in `plugins=(…)` in `~/.zshrc`. If something later in the file rebinds Tab, call `fzf_rtfm_rebind_tab` at the end.
 
 ### Zinit
 
 ```zsh
-zinit ice wait lucid
+zinit ice wait lucid atload'fzf_rtfm_rebind_tab'
 zinit snippet /FULL/PATH/TO/RTFM/fzf-man-opts.zsh
 ```
+
+Load this after other completion plugins. `atload` takes Tab back once the snippet is in. If a later `wait` plugin binds Tab again, call `fzf_rtfm_rebind_tab` at the end of `~/.zshrc`.
 
 ---
 
@@ -152,7 +158,7 @@ zinit snippet /FULL/PATH/TO/RTFM/fzf-man-opts.zsh
 | **Type** | Fuzzy-filter the token column |
 | **↑ ↓** / **Ctrl-j** / **Ctrl-k** | Move |
 | **← →** / **Ctrl-h** / **Ctrl-l** | Scroll preview |
-| **Tab** | Zoom into a non-empty directory, or insert file/option/empty-dir and stay open |
+| **Tab** | Lock a non-empty directory and list up to the tree depth inside it, or insert a file, option, or empty directory and stay open |
 | **Enter** | Insert and return to the shell (or apply a Ctrl-f filter while composing) |
 | **Esc** | Abort, or cancel / clear Ctrl-f |
 | **Alt-.** | Toggle hidden names (dotfiles) |
@@ -169,6 +175,7 @@ zinit snippet /FULL/PATH/TO/RTFM/fzf-man-opts.zsh
 | `FZF_RTFM_TMUX_OPTS` | Extra `fzf-tmux` args; default `-d 90%` |
 | `FZF_RTFM_HIST_DEPTH` | History lines for command-picker ranking (default `4000`) |
 | `FZF_RTFM_NO_PATH_SCHEME` | `1` → skip `--scheme path` (very old fzf) |
+| `__fzf_rtfm_tree_depth` | Directory fuzzy depth from the cwd or a locked directory (default `3`). `/` stays one level. Set it before sourcing, or assign it after; a later source keeps your value |
 | `SVDIR` | Runit services for `sv` (default `/service`, else `/var/service`) |
 
 The picker does not read `FZF_DEFAULT_OPTS`. A bind there (for example Enter running a command) would break “Enter only inserts”.
@@ -215,10 +222,10 @@ Technical reference for contributors and anyone debugging the widget.
 
 **Path browsing**
 
-- Always depth 1.
-- After Tab-zoom, display **basenames**; insert/preview use the full path.
-- Typed directory prefix → directories only, no man rows.
-- `/` skips `/proc`, `/sys`, `/dev`, `/run`.
+- From the cwd, or from a directory locked with Tab or a typed prefix (`src/`, `~/…`), fuzzy-match `__fzf_rtfm_tree_depth` levels (default 3). `cd` and `pushd` list directories only. Other path commands list files too.
+- The token column is the path relative to that root (`src/nested/deep` from the cwd, `nested/deep` after `src/` is locked). Insert uses the full path.
+- Typed directory prefix → paths only, no man rows.
+- `/` is one level of directories and skips `/proc`, `/sys`, `/dev`, `/run`.
 - No `..` entries. Hidden names on by default (**Alt-.** toggles).
 
 **Special parsers**
@@ -239,24 +246,28 @@ Technical reference for contributors and anyone debugging the widget.
 ```zsh
 fzf_diagnose_cmd git     # man/help/parse dump for one command
 fzf_rtfm_diagnose        # TTY / fzf / environment dump
+fzf_rtfm_clear_cache     # drop cached man/--help rows for this shell
 ```
 
-If Tab is still stock completion, call `fzf_rtfm_rebind_tab` at the **end** of `~/.zshrc`.  
+RTFM owns Tab. If Tab is still stock completion, call `fzf_rtfm_rebind_tab` at the **end** of `~/.zshrc`.  
 When RTFM has nothing to insert, Tab falls through to the widget that was bound before it (usually `expand-or-complete`).  
+Alt-m is removed only when the widget on it is RTFM’s (`fzf_man_opts_widget` or another `fzf_rtfm_*` / `fzf_tab_unified_*` / `__fzf_*` widget).  
 If typing fails inside tmux: `export FZF_RTFM_USE_TMUX=1`.
 
 **xtrace / `functions -t`:** Tab-continue rebuilds under `__fzf_rtfm_untrace` with stderr redirected (fixed fd 8) so locals and mktemp paths are not painted above the picker. Man pages are parsed from temp files, not kept as huge scalars. Re-source after a debug session if needed.
 
 ### Function reference
 
-Functions are private (`__fzf_*`) except public helpers and widget entrypoints. Nested `*_fin` helpers exist for `trap` cleanup.
+Functions are private (`__fzf_*`) except public helpers and widget entrypoints. Nested `*_fin` helpers clean up temp files on INT/QUIT and then restore those two traps. They do not set or clear EXIT.
 
 **Load-time / UI**
 
 - `__fzf_rtfm_merged_path_scheme`: `--scheme path` when supported  
 - `__fzf_rtfm_fzf_window_common`, `_fzf_binds_*`, `_fzf_preview_window`: shared geometry and keys  
 - `__fzf_rtfm_print_help` / `_ensure_help_script`: **?** pager  
-- `__fzf_rtfm_ensure_preview_script` / `_write_lister` / `_write_transformer` / `_write_toggler`: preview + in-fzf scripts (lister embeds `__fzf_rtfm_list_paths` / `_emit_file_row`)  
+- `__fzf_rtfm_write_focus_script`: picker preview. Kind `m` writes the description; kind `f` writes `ls -ld`. The picker cats that file
+- `__fzf_rtfm_ensure_preview_script`: standalone preview (description, `ls -ld`, directory listing, file head, secret-name skip). Tab does not run it
+- `__fzf_rtfm_write_lister` / `_write_transformer` / `_write_toggler`: in-fzf scripts (lister embeds `__fzf_rtfm_list_paths` / `_emit_file_row`)  
 - `__fzf_rtfm_resolve_path_pick`: join picks onto a typed directory prefix  
 - `__fzf_rtfm_man_options_from_topic`: OPTIONS-section-first man parse  
 - `__fzf_rtfm_untrace`: clear `xtrace` / `functions -t` on RTFM helpers (name auto-discovery)  
@@ -274,7 +285,7 @@ Functions are private (`__fzf_*`) except public helpers and widget entrypoints. 
 - `__fzf_parse_dash_options_block`, `__fzf_parse_man_subcommands`  
 - `__fzf_rtfm_text_wants_files`, `__fzf_rtfm_docs_text` / `_docs_trim`  
 - Docker / ip / sv: `__fzf_docker_*`, `__fzf_ip_*`, `__fzf_sv_*`  
-- `__fzf_build_entries` / `_cached`: router + cache  
+- `__fzf_build_entries` / `_cached`: router + cache. `fzf_rtfm_clear_cache` drops both caches  
 
 **Tab / path / picker**
 
@@ -283,11 +294,12 @@ Functions are private (`__fzf_*`) except public helpers and widget entrypoints. 
 - `__fzf_rtfm_path_only`, `_is_dir_prefix`, `_dir_has_entries`  
 - `__fzf_rtfm_list_paths`, `_emit_file_row`, `_row_apply_token`, `_zoom_prompt`  
 - `__fzf_tab_immediate_file_rows`, `__fzf_pick_mixed`, `__fzf_rtfm_browse_apply`  
+- `__fzf_rtfm_unbind_own_meta_m`: drop Alt-m only when its widget is RTFM’s
 - `__fzf_tab_try_command` / `_try_rtfm` / `_try_path_firstword`  
 - `fzf_tab_unified_impl`, `fzf_rtfm_rebind_tab`  
-- Public: `fzf_diagnose_cmd`, `fzf_rtfm_diagnose`  
+- Public: `fzf_diagnose_cmd`, `fzf_rtfm_diagnose`, `fzf_rtfm_clear_cache`  
 
-At load: `zle -N` + `bindkey '^I'`.
+At load: `zle -N` and `bindkey '^I'` (RTFM owns Tab). Alt-m is unbound only for an RTFM widget.
 
 ### Tests
 
