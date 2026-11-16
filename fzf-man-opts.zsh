@@ -1945,9 +1945,10 @@ __fzf_build_entries() {
       subs="$(__fzf_parse_man_subcommands "$cmd")" || true
       opts="$(__fzf_rtfm_man_options_from_topic "$topic")" || opts=""
       # man -k ^cmd- is empty for pip-style tools that only list verbs in
-      # --help. Keep man options, but still pull Commands from help.
+      # --help. --help is capped at 3s and is not needed when man already
+      # produced options, so a command that waits on the tty cannot hold Tab.
       help_cmds=""
-      if [[ -z "$subs" ]]; then
+      if [[ -z "$subs" && -z "$opts" ]]; then
         help_txt="$(__fzf_get_help_text "$cmd" 2>/dev/null)" || help_txt=""
         if [[ -n "$help_txt" ]]; then
           __fzf_rtfm_note_wants_files "$cmd" "$help_txt"
@@ -2832,6 +2833,7 @@ __fzf_tab_try_command() {
   rc=$?
   if [[ -n "$wrapper" ]]; then
     __fzf_tab_finish_fzf_pick "$rc" "$picked" __fzf_rtfm_apply_locked_rest || return
+    typeset -g __fzf_rtfm_wrapper_pick=1
   else
     __fzf_tab_finish_fzf_pick "$rc" "$picked" __fzf_apply_pick || return
   fi
@@ -3956,12 +3958,15 @@ fzf_tab_unified_impl() {
   fi
   if __fzf_tab_try_command; then
     # Command inserted as "cmd ": refresh tokens and open options/arguments next.
+    # A locked wrapper (sudo …) only inserts the picked line. Opening man/--help
+    # in the same Tab is a second wait, and --help is allowed to run for 3s.
     __fzf_zle_token_state
-    if ! __fzf_tab_completing_command_name; then
+    if [[ -z "${__fzf_rtfm_wrapper_pick-}" ]] && ! __fzf_tab_completing_command_name; then
       __fzf_tab_try_rtfm || __fzf_rtfm_fallback_tab
     else
       zle redisplay
     fi
+    __fzf_rtfm_wrapper_pick=
     return 0
   fi
   if __fzf_tab_try_rtfm; then
