@@ -83,7 +83,7 @@ $ ip addr <Tab>          → ip-address man options / verbs
 $ sv status <Tab>        → services under $SVDIR
 ```
 
-Accepting a history line keeps `sudo` and inserts the rest (`xbps-install -Suvy`). A directory picked from `/`, `~`, `$HOME`, or `./` stays open (`sudo src/`) so the next Tab can walk into it. The same lock applies to `cd` and `pushd`: past `cd` and `pushd` lines come first, then directories, and the fragment you typed is only the filter.
+Accepting a history line keeps `sudo` and inserts the rest (`xbps-install -Suvy`). A directory picked from `/`, `~`, `$HOME`, or `./` stays open (`sudo src/`) so the next Tab can walk into it. The same lock applies to `cd` and `pushd`: past directories that still exist come first, then the directories here. Every `cd` and `pushd` path is absolute. A name that is not a directory from here is not listed. The fragment you typed is only the filter.
 
 ### In-picker help
 

@@ -799,10 +799,45 @@ lastw='$HOME'
 dir='' base='stale'
 __fzf_tab_path_token_dir_base
 assert_ok 'HOME lists that directory' '[[ "$dir" == /tmp && -z "$base" ]]'
+assert_ok 'HOME is not an fzf query' \
+  '[[ -z "$(__fzf_rtfm_picker_query "$base" "$lastw")" ]]'
 lastw='$HOME/no-such'
 __fzf_tab_path_token_dir_base
 assert_ok 'HOME/path lists inside HOME' '[[ "$dir" == /tmp && "$base" == no-such ]]'
+assert_ok 'an unfinished HOME path stays the query' \
+  '[[ "$(__fzf_rtfm_picker_query "$base" "$lastw")" == no-such ]]'
 HOME="$_saved_home"
+_tilde_hold=$(mktemp -d "${TMPDIR:-/tmp}/rtfm-tilde.XXXXXX")
+mkdir -p "$_tilde_hold/Projects/nested" "$_tilde_hold/My Dir"
+HOME="$_tilde_hold"
+assert_ok 'tilde expands to HOME' \
+  '[[ "$(__fzf_rtfm_expand_path_token "~")" == "$HOME" ]]'
+assert_ok 'tilde path expands under HOME' \
+  '[[ "$(__fzf_rtfm_expand_path_token "~/Projects")" == "$HOME/Projects" ]]'
+assert_ok 'tilde path with a space expands under HOME' \
+  '[[ "$(__fzf_rtfm_expand_path_token "~/My Dir")" == "$HOME/My Dir" ]]'
+lastw='~'
+dir='' base='stale'
+__fzf_tab_path_token_dir_base
+assert_ok 'tilde lists HOME' '[[ "$dir" == "$HOME" && -z "$base" ]]'
+assert_ok 'tilde is not an fzf query' \
+  '[[ -z "$(__fzf_rtfm_picker_query "$base" "$lastw")" ]]'
+lastw='~/Projects'
+dir='' base='stale'
+__fzf_tab_path_token_dir_base
+assert_ok 'a finished tilde directory is the list root' \
+  '[[ "$dir" == "$HOME/Projects" && -z "$base" ]]'
+assert_ok 'a finished tilde directory is not an fzf query' \
+  '[[ -z "$(__fzf_rtfm_picker_query "$base" "$lastw")" ]]'
+assert_ok 'a tilde prefix joins the pick' \
+  '[[ "$(__fzf_rtfm_resolve_path_pick child)" == "~/Projects/child" ]]'
+lastw='~/Projects/ne'
+dir='' base='stale'
+__fzf_tab_path_token_dir_base
+assert_ok 'an unfinished tilde path stays the query' \
+  '[[ "$dir" == "$HOME/Projects" && "$base" == ne && "$(__fzf_rtfm_picker_query "$base" "$lastw")" == ne ]]'
+HOME="$_saved_home"
+command rm -rf -- "$_tilde_hold"
 assert_ok 'quote leaves a builtin name alone' \
   '[[ "$(__fzf_rtfm_shell_quote_path "[[")" == "[[" ]]'
 assert_ok 'quote leaves g++ alone' \
@@ -1307,6 +1342,58 @@ assert_ok 'a bare command does not lock a wrapper' \
 _cd_rows="$(printf '%s\n' 'cd /etc' 'pushd /tmp' | __fzf_rtfm_rank_follow_lines args cd | __fzf_rtfm_cd_history_rows_from)"
 assert_ok 'cd history row is kind h and keeps the path as the token' \
   'print -r -- "$_cd_rows" | command awk -F "\t" '\''$1=="/etc" && $2=="h" {found=1} END{exit !found}'\'''
+_cd_fix=$(mktemp -d "${TMPDIR:-/tmp}/rtfm-cd.XXXXXX")
+mkdir -p "$_cd_fix/src"
+_cd_oldpwd="$PWD"
+_cd_home="$HOME"
+cd -- "$_cd_fix"
+HOME="$_cd_fix"
+_cd_clean="$(printf '%s\n' \
+  "cd $_cd_fix/src" \
+  "cd $_cd_fix/src/" \
+  "cd $_cd_fix/missing" \
+  "cd src" \
+  'cd ~/.Downloads' | __fzf_rtfm_rank_follow_lines args cd | __fzf_rtfm_cd_history_rows_from)"
+HOME="$_cd_home"
+assert_ok 'cd history drops a path that is not a directory' \
+  '[[ "$_cd_clean" != *missing* && "$_cd_clean" != *Downloads* ]]'
+assert_ok 'cd history keeps one row when the spellings name one directory' \
+  'print -r -- "$_cd_clean" | command awk -F "\t" '\''$2=="h"{c++} END{exit !(c==1)}'\'''
+_cd_abs="${_cd_fix:A}/src"
+assert_ok 'cd history shows the name under the current directory' \
+  '[[ "${_cd_clean%%$'\''\t'\''*}" == src ]]'
+assert_ok 'cd history keeps the absolute path for insert' \
+  'print -r -- "$_cd_clean" | command awk -F "\t" -v abs="'"$_cd_abs"'" '\''$3==abs {found=1} END{exit !found}'\'''
+_cd_fast_hist=$(mktemp "${TMPDIR:-/tmp}/rtfm-cdhist.XXXXXX")
+printf '%s\n' \
+  ": 1:0;cd -- ${_cd_abs}" \
+  ": 2:0;cd -- ${_cd_fix}/missing" \
+  ": 3:0;ls" \
+  ": 4:0;cd -- ${_cd_abs}" \
+  ": 5:0;cd -- ${_cd_fix}" >>"$_cd_fast_hist"
+_cd_fast_old=${HISTFILE-}
+HISTFILE=$_cd_fast_hist
+_cd_fast="$(__fzf_rtfm_cd_history_rows)"
+HISTFILE=$_cd_fast_old
+command rm -f -- "$_cd_fast_hist"
+_cd_fast_first=${_cd_fast%%$'\n'*}
+_cd_want=$'src\t'h$'\t'"${_cd_abs}"
+assert_ok 'cd history file skips fc and lists the real directory first' \
+  '[[ $_cd_fast_first == $_cd_want ]]'
+assert_ok 'cd history file drops a missing directory' \
+  '[[ $_cd_fast != *missing* ]]'
+mkdir -p -- "$_cd_fix/other"
+_cd_abs_rows="$(__fzf_rtfm_cd_abs_file_rows $'src\tf\t'"$_cd_fix/src"$'\nrel\tf\t./src\nother\tf\t'"$_cd_fix/other" "${_cd_abs}"$'\t'h$'\t'"cd ${_cd_abs}")"
+_cd_want_row=$'other\t'f$'\t'"${_cd_fix}/other"
+assert_ok 'cd file rows show the short name and keep the absolute path' \
+  '[[ $_cd_abs_rows == $_cd_want_row ]]'
+_cd_files=$'src\tf\t'"$_cd_fix/src"
+_cd_beyond="$(__fzf_rtfm_cd_history_beyond "$_cd_clean" "$_cd_files")"
+assert_ok 'cd history does not repeat a directory the walk already lists' \
+  '[[ -z "$_cd_beyond" ]]'
+HOME="$_cd_home"
+cd -- "$_cd_oldpwd"
+command rm -rf -- "$_cd_fix"
 
 # --- cache clear and trap restore ---
 __fzf_rtfm_entry_cache[rtfm-probe]=$'\t'

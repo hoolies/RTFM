@@ -471,6 +471,10 @@ __fzf_rtfm_write_focus_script() {
     __fzf_rtfm_sh_set statefile "$state"
     print -r 'tok=$1'
     print -r 'kind=$2'
+    print -r 'full=$3'
+    print -r 'if [ "$kind" = f ] && [ -n "$full" ]; then'
+    print -r '  tok=$full'
+    print -r 'fi'
     print -r 'if [ "$kind" = h ]; then'
     print -r '  printf "%s\n" "$tok" > "$preview_out"'
     print -r '  exit 0'
@@ -2306,8 +2310,7 @@ __fzf_rtfm_resolve_path_pick() {
   fi
   # Only join when the current token is a directory prefix.
   if [[ "$prefix" != */ ]]; then
-    exp="$prefix"
-    [[ "$exp" == '~'* ]] && exp="${~exp}"
+    exp="$(__fzf_rtfm_expand_path_token "$prefix")"
     if [[ ! -d "$exp" ]]; then
       print -r -- "$picked"
       return 0
@@ -2375,10 +2378,30 @@ __fzf_rtfm_dir_pick_stays_open() {
   [[ "$cmd" == cd || "$cmd" == pushd ]]
 }
 
+# True when the line being completed is cd or pushd, not sudo.
+__fzf_rtfm_cmd_is_cd() {
+  setopt localoptions noshwordsplit
+  local line="${prefix_rest:-$LBUFFER}"
+  local -a words
+  local scan idx cmd
+  [[ -n "$line" ]] || return 1
+  words=("${(@f)$( __fzf_rtfm_wsplit "$line" )}")
+  (( ${#words} )) || return 1
+  scan="$(__fzf_rtfm_scan_command_words "${words[@]}")" || return 1
+  [[ "$scan" == cmd\ * ]] || return 1
+  idx="${scan#cmd }"
+  cmd="$(__fzf_rtfm_shell_unquote "${words[idx]}")"
+  [[ "$cmd" == cd || "$cmd" == pushd ]]
+}
+
 __fzf_apply_dir_pick() {
   local picked="$1" trail=""
   [[ -z "$picked" ]] && return 1
   picked="$(__fzf_rtfm_resolve_path_pick "$picked")"
+  if __fzf_rtfm_cmd_is_cd; then
+    local _abs
+    _abs="$(__fzf_rtfm_dir_key "$picked")" && picked="$_abs"
+  fi
   picked="${picked%/}/"
   picked="$(__fzf_rtfm_shell_quote_path "$picked")"
   __fzf_rtfm_dir_pick_stays_open || trail=" "
@@ -2705,22 +2728,193 @@ __fzf_rtfm_wrapper_pick_lines() {
   done < <(__fzf_tab_command_names)
 }
 
-# cd/pushd history as picker rows: display is the part after cd/pushd.
-__fzf_rtfm_cd_history_rows_from() {
+# Absolute path of a directory token, or nothing if it is not a directory
+# from here. ~ and $HOME are expanded. Slash and no-slash forms share a key.
+__fzf_rtfm_dir_key() {
   setopt localoptions noshwordsplit
-  local tail
+  local exp="$1"
+  [[ -n "$exp" ]] || return 1
+  exp="$(__fzf_rtfm_expand_path_token "$(__fzf_rtfm_shell_unquote "$exp")")"
+  exp="${exp%/}"
+  [[ -n "$exp" && -d "$exp" ]] || return 1
+  print -r -- "${exp:A}"
+}
+
+# Left column: drop the current directory. /home/you/Projects from ~ is Projects.
+# A path outside the current directory stays absolute.
+__fzf_rtfm_cd_rel_display() {
+  setopt localoptions noshwordsplit
+  local abs="$1" pwd="${PWD:A}"
+  [[ -n "$abs" ]] || return 1
+  abs="${abs%/}"
+  [[ -n "$abs" ]] || abs=/
+  pwd="${pwd%/}"
+  [[ -n "$pwd" ]] || pwd=/
+  if [[ "$abs" == "$pwd" ]]; then
+    print -r -- "."
+    return 0
+  fi
+  if [[ "$pwd" == / ]]; then
+    print -r -- "${abs#/}"
+    return 0
+  fi
+  if [[ "$abs" == "$pwd"/* ]]; then
+    print -r -- "${abs#"$pwd"/}"
+    return 0
+  fi
+  print -r -- "$abs"
+}
+
+# cd/pushd history as picker rows. The left column is relative to here.
+# Field 3 stays the absolute path that gets inserted.
+__fzf_rtfm_cd_history_rows_from() {
+  setopt localoptions noshwordsplit extendedglob
+  local tail key
+  local -A seen
   while IFS= read -r tail; do
     [[ -n "$tail" ]] || continue
-    print -r -- "${tail}"$'\th\t'"cd ${tail}"
+    # `cd -- /path` ranks as the two words "-- /path".
+    [[ "$tail" == --[[:space:]]* ]] && tail="${tail##--[[:space:]]#}"
+    [[ -n "$tail" && "$tail" != -- ]] || continue
+    [[ "$tail" == -* ]] && continue
+    key="$(__fzf_rtfm_dir_key "$tail")" || continue
+    [[ -n "${seen[$key]-}" ]] && continue
+    seen[$key]=1
+    print -r -- "$(__fzf_rtfm_cd_rel_display "$key")"$'\th\t'"${key}"
   done
 }
 
-__fzf_rtfm_cd_history_rows() {
+# Directory rows for cd/pushd. The left column is relative to here.
+# Field 3 is the absolute path that gets inserted.
+# $2 is history rows; their absolute path is the last field.
+__fzf_rtfm_cd_abs_file_rows() {
+  setopt localoptions noshwordsplit extendedglob
+  local files="$1" hist="${2-}" row extra dirp hkey show
+  local -a hlines flines
+  local -A seen
+  local pwd="${PWD:A}"
+  hlines=("${(@f)hist}")
+  flines=("${(@f)files}")
+  for row in "${hlines[@]}"; do
+    [[ -n "$row" ]] || continue
+    hkey="${row##*$'\t'}"
+    if [[ "$hkey" != /* ]]; then
+      hkey="${row%%$'\t'*}"
+    fi
+    [[ "$hkey" != / ]] && hkey="${hkey%/}"
+    seen[$hkey]=1
+  done
+  for row in "${flines[@]}"; do
+    [[ -n "$row" ]] || continue
+    extra="${row#*$'\t'}"
+    extra="${extra#*$'\t'}"
+    extra="${extra%%$'\t'*}"
+    [[ -n "$extra" ]] || extra="${row%%$'\t'*}"
+    dirp="$extra"
+    if [[ "$dirp" != /* ]]; then
+      dirp="${dirp#./}"
+      if [[ "$pwd" == / ]]; then
+        dirp="/${dirp}"
+      else
+        dirp="${pwd}/${dirp}"
+      fi
+    fi
+    [[ "$dirp" != / ]] && dirp="${dirp%/}"
+    [[ -n "$dirp" ]] || continue
+    [[ -n "${seen[$dirp]-}" ]] && continue
+    [[ -d "$dirp" ]] || continue
+    seen[$dirp]=1
+    show="$(__fzf_rtfm_cd_rel_display "$dirp")"
+    print -r -- "${show}"$'\tf\t'"${dirp}"
+  done
+}
+
+# Drop history rows whose directory is already in the cwd listing. The walk's
+# relative row is the one that stays, so the same directory is not listed twice.
+__fzf_rtfm_cd_history_beyond() {
   setopt localoptions noshwordsplit
-  local rows
-  rows="$(__fzf_rtfm_hist_ranked_tails args cd | __fzf_rtfm_cd_history_rows_from)" || rows=""
-  [[ -n "$rows" ]] || return 0
-  print -r -- "$rows"
+  local hist="$1" files="$2" row extra key
+  local -A listed
+  while IFS= read -r row; do
+    [[ -n "$row" ]] || continue
+    extra="${row#*$'\t'}"
+    extra="${extra#*$'\t'}"
+    extra="${extra%%$'\t'*}"
+    [[ -n "$extra" ]] || continue
+    key="$(__fzf_rtfm_dir_key "$extra")" || continue
+    listed[$key]=1
+  done <<< "${files}"
+  while IFS= read -r row; do
+    [[ -n "$row" ]] || continue
+    key="$(__fzf_rtfm_dir_key "${row%%$'\t'*}")" || continue
+    [[ -n "${listed[$key]-}" ]] && continue
+    print -r -- "$row"
+  done <<< "${hist}"
+}
+
+# Past cd/pushd directories, most used first. Read the history file.
+# fc -ln formats every event in the shell and is what made Tab wait.
+__fzf_rtfm_cd_history_rows() {
+  setopt localoptions noshwordsplit extendedglob
+  local hist="${HISTFILE-}" depth="${FZF_RTFM_HIST_DEPTH:-4000}"
+  local line rest dirp key row
+  local -A freq rec seen
+  local -a packed ordered
+  local -i n=0
+  [[ "$depth" == <-> ]] || depth=4000
+  while IFS= read -r line; do
+    n+=1
+    [[ "$line" == :\ <->:<->\;* ]] && line="${line#*;}"
+    line="${line##[[:space:]]#}"
+    [[ "$line" == (builtin|command)[[:space:]]* ]] && line="${line##(builtin|command)[[:space:]]#}"
+    case "$line" in
+      cd | pushd)
+        dirp="$HOME"
+        ;;
+      cd[[:space:]]* | pushd[[:space:]]*)
+        rest="${line#*[[:space:]]}"
+        rest="${rest##[[:space:]]#}"
+        while [[ "$rest" == -[qsLP]##[[:space:]]* ]]; do
+          rest="${rest##-[qsLP]##[[:space:]]#}"
+        done
+        [[ "$rest" == --[[:space:]]* ]] && rest="${rest##--[[:space:]]#}"
+        [[ -z "$rest" || "$rest" == -- || "$rest" == - ]] && continue
+        [[ "$rest" == [+-]<-> || "$rest" == \~<-> || "$rest" == \~[+-]* ]] && continue
+        if [[ "$rest" != \"* && "$rest" != \'* && "$rest" != *\\[[:space:]]* ]]; then
+          [[ "$rest" == *[[:space:]]* ]] && continue
+        fi
+        dirp="${(Q)rest}"
+        [[ "$dirp" != / ]] && dirp="${dirp%/}"
+        ;;
+      *)
+        continue
+        ;;
+    esac
+    [[ -n "$dirp" ]] || continue
+    freq[$dirp]=$(( ${freq[$dirp]:-0} + 1 ))
+    rec[$dirp]=$n
+  done < <(
+    if [[ -n "$hist" && -r "$hist" ]]; then
+      command tail -n "$depth" -- "$hist"
+    else
+      builtin fc -ln -"$depth" 2>/dev/null
+    fi
+  )
+  (( ${#freq} )) || return 0
+  for dirp in "${(@k)freq}"; do
+    packed+=("${(l:9::0:)freq[$dirp]}"$'\t'"${(l:9::0:)rec[$dirp]}"$'\t'"${dirp}")
+  done
+  ordered=("${(@Oa)packed}")
+  for row in "${ordered[@]}"; do
+    dirp="${row#*$'\t'}"
+    dirp="${dirp#*$'\t'}"
+    [[ -d "$dirp" ]] || continue
+    key="${dirp:A}"
+    [[ "$key" != / ]] && key="${key%/}"
+    [[ -n "${seen[$key]-}" ]] && continue
+    seen[$key]=1
+    print -r -- "$(__fzf_rtfm_cd_rel_display "$key")"$'\t'h$'\t'"${key}"
+  done
 }
 
 # Insert the picked tail after the locked prefix (sudo, cd, …).
@@ -2730,9 +2924,16 @@ __fzf_rtfm_apply_locked_rest() {
   [[ -n "$picked" ]] || return 1
   if [[ "$picked" == */ ]]; then
     picked="$(__fzf_rtfm_resolve_path_pick "${picked%/}")"
+    if __fzf_rtfm_cmd_is_cd; then
+      local _abs
+      _abs="$(__fzf_rtfm_dir_key "$picked")" && picked="$_abs"
+    fi
     picked="${picked%/}/"
     picked="$(__fzf_rtfm_shell_quote_path "$picked")"
     trail=""
+  elif __fzf_rtfm_cmd_is_cd; then
+    local _abs
+    _abs="$(__fzf_rtfm_dir_key "$picked")" && picked="$_abs"
   fi
   if [[ -z "$prefix_rest" ]]; then
     LBUFFER="${picked}${trail}"
@@ -3065,8 +3266,18 @@ __fzf_rtfm_expand_path_token() {
     '${HOME}/'*)
       exp="${HOME}/${exp#\$\{HOME\}/}"
       ;;
+    '~')
+      exp="${HOME}"
+      ;;
+    '~/'*)
+      exp="${HOME}/${exp#\~/}"
+      ;;
+    '~'[-+]* | '~'[0-9]*)
+      # ~- ~+ ~1 are directory-stack names, not filesystem paths.
+      ;;
     '~'*)
-      exp="${~exp}"
+      # ~otheruser, with or without a path after it.
+      exp=${~exp}
       ;;
   esac
   print -r -- "$exp"
@@ -3096,6 +3307,22 @@ __fzf_rtfm_path_is_explicit() {
   w="$(__fzf_rtfm_shell_unquote "${1-$lastw}")"
   __fzf_rtfm_is_home_ref "$w" && return 0
   [[ "$w" == /* || "$w" == '~'* || "$w" == */* ]]
+}
+
+# fzf query for a path token. ~, $HOME, and a finished directory are the
+# list root, so they must not also be the filter. A fragment (src, ~/Pro)
+# stays the query.
+__fzf_rtfm_picker_query() {
+  setopt localoptions noshwordsplit
+  local q base="${1-$base}"
+  q="$(__fzf_rtfm_shell_unquote "${2-$lastw}")"
+  if [[ "$q" == / || "$q" == */* || "$q" == */ ]]; then
+    q="$base"
+  fi
+  if [[ -z "$base" ]] && __fzf_rtfm_path_is_explicit "${2-$lastw}"; then
+    q=""
+  fi
+  print -r -- "$q"
 }
 
 # Path commands: no slash and no leading ~ means the search root is the cwd.
@@ -3239,7 +3466,9 @@ __fzf_rtfm_row_apply_token() {
   kind="${extra%%$'\t'*}"
   extra="${extra#*$'\t'}"
   extra="${extra%%$'\t'*}"
-  if [[ "$kind" == f && -n "$extra" ]]; then
+  if [[ "$kind" == f || "$kind" == h ]] && [[ "$extra" == /* ]]; then
+    print -r -- "$extra"
+  elif [[ "$kind" == f && -n "$extra" ]]; then
     print -r -- "$extra"
   else
     print -r -- "$display"
@@ -3295,7 +3524,7 @@ __fzf_tab_try_path_firstword() {
   __fzf_rtfm_is_dir_prefix && list_mode=dirs
   file_rows="$(__fzf_tab_immediate_file_rows "$dir" "$list_mode" "$__fzf_rtfm_tree_depth" 1)"
   [[ -n "$file_rows" ]] || { zle redisplay; return 0; }
-  q="$base"
+  q="$(__fzf_rtfm_picker_query "$base" "$lastw")"
   __fzf_rtfm_browse_apply "" "$file_rows" 'path> ' "$q" "$list_mode" || return
 }
 
@@ -3379,13 +3608,13 @@ __fzf_pick_mixed() {
     preview_opts=(
       --preview="cat -- $(__fzf_rtfm_sh_sq "$preview_out")"
       --preview-window="$__fzf_rtfm_fzf_preview_window"
-      --bind "focus:execute-silent($(__fzf_rtfm_sh_sq "$focus_script") {1} {2})+refresh-preview"
+      --bind "focus:execute-silent($(__fzf_rtfm_sh_sq "$focus_script") {1} {2} {3})+refresh-preview"
     )
     # Enter via transform when man_rows present; otherwise --expect=enter.
     expect_opts=(--expect=tab,enter)
     bind_opts=(
       "${__fzf_rtfm_fzf_binds_preview_nav[@]}"
-      --bind "tab:transform:$(__fzf_rtfm_sh_sq "$transformer") {1} {2}"
+      --bind "tab:transform:$(__fzf_rtfm_sh_sq "$transformer") {3} {2}"
       --bind "alt-.:transform:$(__fzf_rtfm_sh_sq "$toggler")"
     )
 
@@ -3883,13 +4112,15 @@ __fzf_tab_try_rtfm() {
       local _cdepth _cdhist
       _cdepth="$(__fzf_rtfm_list_depth_for "$dir")"
       file_rows="$(__fzf_tab_immediate_file_rows "$dir" dirs "$_cdepth" 1)"
-      # Bare cd/pushd fragment stays a query. History of cd and pushd
-      # comes first; deleting the query shows that history and the dirs.
+      # Past cd/pushd directories come first. Every path is absolute.
+      # A name that is not a directory from here is left out.
+      _cdhist=""
       if ! __fzf_rtfm_path_is_explicit "$lastw"; then
         _cdhist="$(__fzf_rtfm_cd_history_rows)" || _cdhist=""
-        if [[ -n "$_cdhist" ]]; then
-          file_rows="$(printf '%s\n%s\n' "$_cdhist" "$file_rows")"
-        fi
+      fi
+      file_rows="$(__fzf_rtfm_cd_abs_file_rows "$file_rows" "$_cdhist")"
+      if [[ -n "$_cdhist" ]]; then
+        file_rows="$(printf '%s\n%s\n' "$_cdhist" "$file_rows")"
       fi
     fi
   else
@@ -3925,10 +4156,7 @@ __fzf_tab_try_rtfm() {
   fi
   [[ -n "$mixed" ]] || return 1
 
-  q="$(__fzf_rtfm_shell_unquote "$lastw")"
-  if [[ "$q" == / || "$q" == */* || "$q" == */ ]]; then
-    q="$base"
-  fi
+  q="$(__fzf_rtfm_picker_query "$base" "$lastw")"
   # Complete sub on the token (`docker ps`, `git status`): show its options
   # unfiltered. Incomplete prefix (`docker p`, `git sta`): keep q=lastw.
   if (( sub_complete )); then
